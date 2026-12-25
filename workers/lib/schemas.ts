@@ -59,6 +59,9 @@ export const ErrorResponseSchema = z.object({
 	error: z.string(),
 });
 
+const HeaderPart = z.string().regex(/^[^\r\n]*$/, "Header must not contain CR or LF");
+const ALLOWED_HEADER = /^(List-Unsubscribe(-Post)?|Auto-Submitted|Precedence|Feedback-ID|X-.+)$/i;
+
 export const SendEmailRequestSchema = z
 	.object({
 		to: RecipientFieldSchema,
@@ -88,8 +91,13 @@ export const SendEmailRequestSchema = z
 				}),
 			)
 			.optional(),
-		in_reply_to: z.string().optional(),
-		references: z.array(z.string()).optional(),
+		sync: z.boolean().default(false),
+		skip_sent_archive: z.boolean().default(false),
+		headers: z.record(HeaderPart, HeaderPart).default({}).transform((headers) =>
+			Object.fromEntries(Object.entries(headers).filter(([name]) => ALLOWED_HEADER.test(name))),
+		),
+		in_reply_to: HeaderPart.optional(),
+		references: z.array(HeaderPart).optional(),
 		thread_id: z.string().optional(),
 	})
 	.refine((data) => data.html || data.text, {
@@ -99,4 +107,9 @@ export const SendEmailRequestSchema = z
 export const SendEmailResponseSchema = z.object({
 	id: z.string(),
 	status: z.string(),
+	message_id: z.string().optional(),
 });
+
+export type SendResponse =
+	| { status: 200 | 202; body: z.infer<typeof SendEmailResponseSchema> }
+	| { status: 422 | 429 | 502; body: { error: string; code?: string } };

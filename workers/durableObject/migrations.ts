@@ -168,4 +168,12 @@ export const mailboxMigrations: Migration[] = [
             CREATE INDEX IF NOT EXISTS idx_emails_folder_date ON emails(folder_id, date DESC);
         `,
 	},
+	{
+		name: "9_add_idempotency_keys",
+		sql: `CREATE TABLE IF NOT EXISTS idempotency_keys (
+			key TEXT PRIMARY KEY NOT NULL,
+			response TEXT NOT NULL,
+			expires_at INTEGER NOT NULL
+		)`,
+	},
 ];

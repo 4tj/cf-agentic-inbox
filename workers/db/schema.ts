@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
+import type { SendResponse } from "../lib/schemas";
 import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
 
 export const folders = sqliteTable("folders", {
@@ -41,4 +42,10 @@ export const attachments = sqliteTable("attachments", {
 	size: integer("size").notNull(),
 	content_id: text("content_id"),
 	disposition: text("disposition"),
+});
+
+export const idempotencyKeys = sqliteTable("idempotency_keys", {
+	key: text("key").primaryKey(),
+	response: text("response", { mode: "json" }).$type<SendResponse>().notNull(),
+	expires_at: integer("expires_at").notNull(),
 });

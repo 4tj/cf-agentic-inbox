@@ -6,7 +6,7 @@ import { routeAgentRequest } from "agents";
 import { Hono } from "hono";
 import { jwtVerify, createRemoteJWKSet } from "jose";
 import { createRequestHandler } from "react-router";
-import { app as apiApp, receiveEmail } from "./index";
+import { apiErrorHandler, app as apiApp, receiveEmail } from "./index";
 import { EmailMCP } from "./mcp";
 import { isPublicShareRequestUrl } from "./lib/share-host";
 import type { Env } from "./types";
@@ -42,6 +42,7 @@ function getAccessUrls(teamDomain: string) {
 
 // Main app that wraps the API and adds React Router fallback
 const app = new Hono<{ Bindings: Env }>();
+app.onError(apiErrorHandler);
 
 // Cloudflare Access JWT validation middleware (production only)
 app.use("*", async (c, next) => {
