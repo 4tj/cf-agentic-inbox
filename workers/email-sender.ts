@@ -94,3 +94,12 @@ export async function sendEmail(
 	const result = await binding.send(message as any);
 	return { messageId: result.messageId };
 }
+
+export function sendErrorStatus(code?: string) {
+	if (code === "E_DAILY_LIMIT_EXCEEDED" || code === "E_RATE_LIMIT_EXCEEDED") return 429;
+	if (
+		code === "E_SENDER_NOT_VERIFIED" || code === "E_DOMAIN_NOT_VERIFIED" ||
+		code === "E_MESSAGE_TOO_LARGE" || /^E_(INVALID|RESTRICTED|UNVERIFIED|ATTACHMENT)_/.test(code ?? "")
+	) return 422;
+	return 502;
+}

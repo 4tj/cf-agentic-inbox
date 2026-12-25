@@ -4,10 +4,11 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/durable-sqlite";
-import { eq, and, or, asc, desc, sql } from "drizzle-orm";
+import { eq, lte, and, or, asc, desc, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import * as schema from "../db/schema";
 import { Folders } from "../../shared/folders";
+import type { SendResponse } from "../lib/schemas";
 import type { Env } from "../types";
 import { applyMigrations, mailboxMigrations } from "./migrations";
 
@@ -107,6 +108,30 @@ export class MailboxDO extends DurableObject<Env> {
 		super(state, env);
 		this.db = drizzle(this.ctx.storage, { schema });
 		applyMigrations(this.ctx.storage.sql, mailboxMigrations, this.ctx.storage);
+	}
+
+	// Coalesce retries during delivery without blocking unrelated mailbox work.
+	#sending = new Map<string, Promise<SendResponse>>();
+
+	async sendOnce(key: string, send: () => Promise<SendResponse>): Promise<SendResponse> {
+		const pending = this.#sending.get(key);
+		if (pending) return pending;
+
+		const table = schema.idempotencyKeys;
+		const prune = () => this.db.delete(table).where(lte(table.expires_at, Date.now())).run();
+		prune();
+		const cached = this.db.select().from(table).where(eq(table.key, key)).get();
+		if (cached) return cached.response;
+
+		const delivery = send().then((response) => {
+			if (response.status === 200 || response.status === 202) {
+				prune();
+				this.db.insert(table).values({ key, response, expires_at: Date.now() + 86_400_000 }).run();
+			}
+			return response;
+		}).finally(() => this.#sending.delete(key));
+		this.#sending.set(key, delivery);
+		return delivery;
 	}
 
 	// ── Email CRUD (Drizzle) ───────────────────────────────────────

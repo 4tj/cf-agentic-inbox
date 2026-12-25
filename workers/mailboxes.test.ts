@@ -29,14 +29,14 @@ function makeEnv(mailboxIds: string[], unread: Record<string, number | Error>) {
 }
 
 describe("GET /api/v1/mailboxes", () => {
-	it("includes each mailbox's inbox unread count", async () => {
+	it("E4 returns mailbox addresses, names and inbox unread counts", async () => {
 		const env = makeEnv(["a@x.com", "b@x.com"], { "a@x.com": 3, "b@x.com": 0 });
 		const res = await app.request("/api/v1/mailboxes", {}, env);
 		expect(res.status).toBe(200);
-		const body = (await res.json()) as Array<{ id: string; unreadCount: number }>;
-		expect(body).toHaveLength(2);
-		expect(body.find((m) => m.id === "a@x.com")?.unreadCount).toBe(3);
-		expect(body.find((m) => m.id === "b@x.com")?.unreadCount).toBe(0);
+		expect(await res.json()).toEqual([
+			{ id: "a@x.com", email: "a@x.com", name: "a@x.com", unreadCount: 3 },
+			{ id: "b@x.com", email: "b@x.com", name: "b@x.com", unreadCount: 0 },
+		]);
 	});
 
 	it("falls back to 0 when a mailbox's DO query fails, without breaking the list", async () => {

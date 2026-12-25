@@ -2,11 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-import { type Context, Hono } from "hono";
+import { type Context, type ErrorHandler, Hono } from "hono";
 import { cors } from "hono/cors";
 import PostalMime from "postal-mime";
 import { z } from "zod";
-import { sendEmail } from "./email-sender";
+import { sendEmail, sendErrorStatus } from "./email-sender";
 import { isSpamEmail } from "./lib/ai";
 import { storeAttachments, type StoredAttachment } from "./lib/attachments";
 import {
@@ -17,7 +17,7 @@ import {
 	listMailboxes,
 	getMailboxStub,
 } from "./lib/email-helpers";
-import { SendEmailRequestSchema } from "./lib/schemas";
+import { SendEmailRequestSchema, type SendResponse } from "./lib/schemas";
 import { handleReplyEmail, handleForwardEmail } from "./routes/reply-forward";
 import { Folders } from "../shared/folders";
 import type { Env } from "./types";
@@ -71,7 +71,23 @@ function boolQuery(c: AppContext, key: string): boolean | undefined {
 
 // -- App & middleware -----------------------------------------------
 
+export const apiErrorHandler: ErrorHandler = (err, c) => {
+	if (c.req.path.startsWith("/api/")) {
+		if (err instanceof SenderValidationError) return c.json({ error: err.message }, 400);
+		if (err instanceof z.ZodError) return c.json({ error: "Invalid request", details: err.issues }, 400);
+		if (err instanceof SyntaxError && c.req.bodyCache.text) return c.json({ error: "Invalid JSON" }, 400);
+	}
+	// Keep Hono's default behavior for page routes and unhandled exceptions.
+	if ("getResponse" in err) {
+		const res = err.getResponse();
+		return c.newResponse(res.body, res);
+	}
+	console.error(err);
+	return c.text("Internal Server Error", 500);
+};
+
 const app = new Hono<MailboxContext>();
+app.onError(apiErrorHandler);
 app.use("/api/*", cors({
 	origin: (origin) => {
 		// Same-origin requests have no Origin header — allow them.
@@ -187,45 +203,67 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 	const body = SendEmailRequestSchema.parse(await c.req.json());
 	const { to, cc, bcc, from, reply_to, subject, html, text, attachments, in_reply_to, references, thread_id } = body;
 
-	let toStr: string, fromEmail: string, fromDomain: string;
-	try {
-		({ toStr, fromEmail, fromDomain } = validateSender(to, from, mailboxId));
-	} catch (e) {
-		if (e instanceof SenderValidationError) return c.json({ error: e.message }, 400);
-		throw e;
+	const { toStr, fromEmail, fromDomain } = validateSender(to, from, mailboxId);
+	const stub = c.var.mailboxStub;
+	const { messageId: id, outgoingMessageId } = generateMessageId(fromDomain);
+	const params = {
+		to, cc, bcc, from, subject, html, text, attachments, replyTo: reply_to,
+		headers: {
+			...body.headers,
+			...(in_reply_to ? buildThreadingHeaders(in_reply_to, references ?? []) : {}),
+		},
+	};
+
+	async function archive(messageId: string) {
+		if (body.skip_sent_archive) return;
+		const attachmentData = await storeAttachments(c.env.BUCKET, id, attachments);
+		const date = new Date().toISOString();
+
+		await stub.createEmail(Folders.SENT, {
+			id, subject, sender: fromEmail, recipient: toStr,
+			cc: cc ? (Array.isArray(cc) ? cc.join(", ") : cc).toLowerCase() : null,
+			bcc: bcc ? (Array.isArray(bcc) ? bcc.join(", ") : bcc).toLowerCase() : null,
+			date, body: html || text || "",
+			in_reply_to: in_reply_to || null, email_references: references ? JSON.stringify(references) : null,
+			thread_id: thread_id || in_reply_to || id, message_id: messageId,
+			raw_headers: JSON.stringify([
+				{ key: "from", value: typeof from === "string" ? from : `${from.name} <${from.email}>` },
+				{ key: "to", value: Array.isArray(to) ? to.join(", ") : to },
+				...(cc ? [{ key: "cc", value: Array.isArray(cc) ? cc.join(", ") : cc }] : []),
+				...(bcc ? [{ key: "bcc", value: Array.isArray(bcc) ? bcc.join(", ") : bcc }] : []),
+				...(reply_to ? [{ key: "reply-to", value: typeof reply_to === "string" ? reply_to : `${reply_to.name} <${reply_to.email}>` }] : []),
+				{ key: "subject", value: subject }, { key: "date", value: date },
+				{ key: "message-id", value: `<${messageId}>` },
+			]),
+		}, attachmentData);
 	}
 
-	const { messageId, outgoingMessageId } = generateMessageId(fromDomain);
-	const stub = c.var.mailboxStub;
-	const attachmentData = await storeAttachments(c.env.BUCKET, messageId, attachments);
+	async function deliver(): Promise<SendResponse> {
+		if (!body.sync) {
+			await archive(outgoingMessageId);
+			c.executionCtx.waitUntil(
+				sendEmail(c.env.EMAIL, params).catch((e) => console.error("Deferred email delivery failed:", e.message)),
+			);
+			return { status: 202, body: { id, status: "sent" } };
+		}
 
-	await stub.createEmail(Folders.SENT, {
-		id: messageId, subject, sender: fromEmail, recipient: toStr,
-		cc: cc ? (Array.isArray(cc) ? cc.join(", ") : cc).toLowerCase() : null,
-		bcc: bcc ? (Array.isArray(bcc) ? bcc.join(", ") : bcc).toLowerCase() : null,
-		date: new Date().toISOString(), body: html || text || "",
-		in_reply_to: in_reply_to || null, email_references: references ? JSON.stringify(references) : null,
-		thread_id: thread_id || in_reply_to || messageId, message_id: outgoingMessageId,
-		raw_headers: JSON.stringify([
-			{ key: "from", value: typeof from === "string" ? from : `${from.name} <${from.email}>` },
-			{ key: "to", value: Array.isArray(to) ? to.join(", ") : to },
-			...(cc ? [{ key: "cc", value: Array.isArray(cc) ? cc.join(", ") : cc }] : []),
-			...(bcc ? [{ key: "bcc", value: Array.isArray(bcc) ? bcc.join(", ") : bcc }] : []),
-			...(reply_to ? [{ key: "reply-to", value: typeof reply_to === "string" ? reply_to : `${reply_to.name} <${reply_to.email}>` }] : []),
-			{ key: "subject", value: subject }, { key: "date", value: new Date().toISOString() },
-			{ key: "message-id", value: `<${outgoingMessageId}>` },
-		]),
-	}, attachmentData);
+		let messageId: string;
+		try {
+			({ messageId } = await sendEmail(c.env.EMAIL, params));
+		} catch (e) {
+			const cause = typeof e === "object" && e !== null ? e : {};
+			const code = "code" in cause && typeof cause.code === "string" ? cause.code : undefined;
+			const error = "message" in cause ? String(cause.message) : String(e);
+			return { status: sendErrorStatus(code), body: { error, code } };
+		}
+		// A Sent copy failure must not cause the caller to resend an accepted message.
+		await archive(messageId).catch((e) => console.error("Sent archive failed:", id, e));
+		return { status: 200, body: { id, status: "sent", message_id: messageId } };
+	}
 
-	c.executionCtx.waitUntil(
-		sendEmail(c.env.EMAIL, {
-			to, cc, bcc, from, subject, html, text,
-			...(reply_to ? { replyTo: reply_to } : {}),
-			attachments: attachments?.map((att) => ({ content: att.content, filename: att.filename, type: att.type, disposition: att.disposition || "attachment", contentId: att.contentId })),
-			...(in_reply_to ? { headers: buildThreadingHeaders(in_reply_to, references || []) } : {}),
-		}).catch((e) => console.error("Deferred email delivery failed:", (e as Error).message)),
-	);
-	return c.json({ id: messageId, status: "sent" }, 202);
+	const key = c.req.header("Idempotency-Key");
+	const result = key ? await stub.sendOnce(key, deliver) : await deliver();
+	return c.json(result.body, result.status);
 });
 
 app.post("/api/v1/mailboxes/:mailboxId/drafts", async (c: AppContext) => {
